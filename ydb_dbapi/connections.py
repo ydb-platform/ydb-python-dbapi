@@ -6,7 +6,9 @@ from abc import abstractmethod
 from collections.abc import Sequence
 from enum import Enum
 from typing import Any
+from typing import Literal
 from typing import NamedTuple
+from typing import overload
 
 import ydb
 from ydb import QuerySessionPool as SessionPool
@@ -280,6 +282,12 @@ class Connection(BaseConnection):
         driver = self._driver_cls(driver_config)
         return self._pool_cls(driver, size=5)
 
+    @overload
+    def cursor(self, stream_results: Literal[False] = False) -> Cursor: ...
+
+    @overload
+    def cursor(self, stream_results: Literal[True]) -> StreamCursor: ...
+
     def cursor(self, stream_results: bool = False) -> Cursor | StreamCursor:
         cursor_cls = (
             self._stream_cursor_cls if stream_results else self._cursor_cls
@@ -349,14 +357,29 @@ class Connection(BaseConnection):
             self._session_pool.release(self._session)
             self._session = None
 
+    @staticmethod
+    def _close_stream_cursor(cursor: StreamCursor) -> Exception | None:
+        try:
+            cursor.close()
+        except Exception as exc:  # noqa: BLE001 - cleanup must continue
+            return exc
+        return None
+
+    def close_streams(self) -> None:
+        first_error: Exception | None = None
+        for cursor in list(self._active_stream_cursors):
+            error = self._close_stream_cursor(cursor)
+            if first_error is None and error is not None:
+                first_error = error
+        self._active_stream_cursors.clear()
+        self._clear_current_cursor()
+        if first_error is not None:
+            raise first_error
+
     @handle_ydb_errors
     def close(self) -> None:
         try:
-            for cursor in list(self._active_stream_cursors):
-                cursor.close()
-            self._active_stream_cursors.clear()
-            if self._current_cursor is not None:
-                self._current_cursor.close()
+            self.close_streams()
         finally:
             try:
                 self.rollback()
@@ -548,6 +571,14 @@ class AsyncConnection(BaseConnection):
         driver = self._driver_cls(driver_config)
         return self._pool_cls(driver, size=5)
 
+    @overload
+    def cursor(
+        self, stream_results: Literal[False] = False
+    ) -> AsyncCursor: ...
+
+    @overload
+    def cursor(self, stream_results: Literal[True]) -> AsyncStreamCursor: ...
+
     def cursor(
         self, stream_results: bool = False
     ) -> AsyncCursor | AsyncStreamCursor:
@@ -619,14 +650,31 @@ class AsyncConnection(BaseConnection):
             await self._session_pool.release(self._session)
             self._session = None
 
+    @staticmethod
+    async def _close_stream_cursor(
+        cursor: AsyncStreamCursor,
+    ) -> Exception | None:
+        try:
+            await cursor.close()
+        except Exception as exc:  # noqa: BLE001 - cleanup must continue
+            return exc
+        return None
+
+    async def close_streams(self) -> None:
+        first_error: Exception | None = None
+        for cursor in list(self._active_stream_cursors):
+            error = await self._close_stream_cursor(cursor)
+            if first_error is None and error is not None:
+                first_error = error
+        self._active_stream_cursors.clear()
+        self._clear_current_cursor()
+        if first_error is not None:
+            raise first_error
+
     @handle_ydb_errors
     async def close(self) -> None:
         try:
-            for cursor in list(self._active_stream_cursors):
-                await cursor.close()
-            self._active_stream_cursors.clear()
-            if self._current_cursor is not None:
-                await self._current_cursor.close()
+            await self.close_streams()
         finally:
             try:
                 await self.rollback()

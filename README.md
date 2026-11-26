@@ -48,17 +48,23 @@ Usage of async connection:
 async with async_connection.cursor() as cursor:
     await cursor.execute("SELECT id, val FROM table")
 
-    row = await cursor.fetchone()
-    rows = await cursor.fetchmany(size=5)
-    rows = await cursor.fetchall()
+    row = cursor.fetchone()
+    rows = cursor.fetchmany(size=5)
+    rows = cursor.fetchall()
 ```
+
+For `AsyncCursor`, `execute()` and `execute_scheme()` are awaited, while
+`fetch*()` and `close()` are synchronous.
 
 ## Stream cursors (server-side cursor)
 
-By default results are fetched and buffered by the driver as soon as
-`execute()` is called. For large result sets pass `stream_results=True`
-to `cursor()`: the driver then streams result sets lazily, fetching the
-next chunk only when `fetch*()` needs it.
+By default `execute()` fetches and buffers all result sets immediately.
+Pass `stream_results=True` to `cursor()` to keep the result on the server:
+the driver then fetches the next result set only when a `fetch*()` call
+needs it, so the whole result is never held in client memory. The session
+stays occupied until the stream is exhausted or the cursor is closed.
+
+Sync:
 
 ```python
 with connection.cursor(stream_results=True) as cursor:
@@ -71,6 +77,8 @@ with connection.cursor(stream_results=True) as cursor:
         print(row)
 ```
 
+Async:
+
 ```python
 async with async_connection.cursor(stream_results=True) as cursor:
     await cursor.execute("SELECT id, val FROM table")
@@ -78,14 +86,33 @@ async with async_connection.cursor(stream_results=True) as cursor:
     rows = await cursor.fetchall()
 ```
 
+`AsyncStreamCursor` differs from the buffered `AsyncCursor`: `execute()`,
+`fetch*()` and `close()` must all be awaited.
+
 Notes:
-- `rowcount` is `-1` while the stream is still being consumed and is
-  reported only after all remaining rows have been fetched or the cursor is
-  closed.
+- Several result sets are consumed automatically one after another;
+  `fetchone()` returns `None` only after the last row of the last result
+  set. `nextset()` is not supported (always returns `False`).
+- `rowcount` stays `-1` while the stream is open. After the stream is
+  exhausted or the cursor is closed it reports the number of rows in the
+  result sets that were loaded from the server; result sets that were
+  never loaded are not counted.
+- Do not call `execute()` again while the previous stream is still being
+  consumed: it raises `ProgrammingError`. Fetch to the end or close the
+  cursor first.
 - In an interactive transaction only one stream cursor may be active at a
-  time: `commit()`, `rollback()` and executing another query while a stream
-  cursor is still streaming raise `ProgrammingError`. Fetch all rows or
-  close the cursor first.
+  time: `commit()`, `rollback()` and executing another query while a
+  stream cursor is still streaming raise `ProgrammingError`.
+- Always close or fully drain the cursor; `with` and `async with` do this
+  automatically. Closing cancels the stream and returns the session to
+  the pool. If `execute()` is cancelled, the session is released as well.
+- `pyformat=True` and query parameters work the same way as for buffered
+  cursors.
+- For connection pools and SQLAlchemy dialects call
+  `connection.close_streams()` (or `await
+  async_connection.close_streams()`) before returning a connection to the
+  pool. It closes every still-active stream cursor; even if one of them
+  fails, the rest are closed and the first error is re-raised afterwards.
 
 ## Query parameters
 
@@ -96,7 +123,8 @@ parameter syntax such as `%(name)s` and `%s`. This mode is opt-in: the
 default connection mode (`pyformat=False`) uses YDB-style `$name`
 placeholders instead, so `%(name)s` and `%s` do not work unless
 `pyformat=True` is set explicitly. The driver will convert placeholders
-and infer YDB types from Python values automatically.
+and infer YDB types from Python values automatically. The same conversion
+applies to `execute_scheme()`.
 
 **Named parameters** — `%(name)s` with a `dict`:
 
