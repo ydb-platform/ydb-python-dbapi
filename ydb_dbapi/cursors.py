@@ -605,23 +605,33 @@ class StreamCursor(Cursor):
         if self._pyformat and parameters is not None:
             query, parameters = convert_query_parameters(query, parameters)
 
+        ydb_parameters = _as_ydb_parameters(parameters)
         self._begin_query()
 
-        if self._tx_context is not None:
-            self._stream = self._execute_transactional_query_stream(
-                tx_context=self._tx_context,
-                query=query,
-                parameters=parameters,
-            )
-            self._register_current_cursor()
-        else:
-            self._stream = self._execute_session_query_stream(
-                query=query,
-                parameters=parameters,
-            )
-            self._register_current_cursor()
+        try:
+            if self._tx_context is not None:
+                self._stream = self._execute_transactional_query_stream(
+                    tx_context=self._tx_context,
+                    query=query,
+                    parameters=ydb_parameters,
+                )
+                self._register_current_cursor()
+            else:
+                self._stream = self._execute_session_query_stream(
+                    query=query,
+                    parameters=ydb_parameters,
+                )
+                self._register_current_cursor()
 
-        self._prime_stream()
+            self._prime_stream()
+        except Exception:
+            if self._stream is not None:
+                with contextlib.suppress(Exception):
+                    self._stream.cancel()
+                self._stream = None
+            self._clear_current_cursor()
+            self._state = CursorStatus.finished
+            raise
 
     def fetchone(self) -> tuple | None:
         self._raise_if_closed()
@@ -1145,23 +1155,33 @@ class AsyncStreamCursor(BufferedCursor):
         if self._pyformat and parameters is not None:
             query, parameters = convert_query_parameters(query, parameters)
 
+        ydb_parameters = _as_ydb_parameters(parameters)
         self._begin_query()
 
-        if self._tx_context is not None:
-            self._stream = await self._execute_transactional_query_stream(
-                tx_context=self._tx_context,
-                query=query,
-                parameters=parameters,
-            )
-            self._register_current_cursor()
-        else:
-            self._stream = await self._execute_session_query_stream(
-                query=query,
-                parameters=parameters,
-            )
-            self._register_current_cursor()
+        try:
+            if self._tx_context is not None:
+                self._stream = await self._execute_transactional_query_stream(
+                    tx_context=self._tx_context,
+                    query=query,
+                    parameters=ydb_parameters,
+                )
+                self._register_current_cursor()
+            else:
+                self._stream = await self._execute_session_query_stream(
+                    query=query,
+                    parameters=ydb_parameters,
+                )
+                self._register_current_cursor()
 
-        await self._prime_stream()
+            await self._prime_stream()
+        except Exception:
+            if self._stream is not None:
+                with contextlib.suppress(Exception):
+                    self._stream.cancel()
+                self._stream = None
+            self._clear_current_cursor()
+            self._state = CursorStatus.finished
+            raise
 
     async def fetchone(self) -> tuple | None:
         self._raise_if_closed()
