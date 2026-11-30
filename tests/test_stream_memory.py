@@ -66,14 +66,25 @@ def _drop_table(connection: ConnectionType) -> None:
     )
 
 
+def _consume_with_fetchone(
+    cursor: dbapi.Cursor
+    | dbapi.StreamCursor
+    | dbapi.AsyncCursor
+    | dbapi.AsyncStreamCursor,
+) -> int:
+    """Read every row without accumulating it in the application."""
+    row_count = 0
+    while maybe_await(cursor.fetchone()) is not None:
+        row_count += 1
+    return row_count
+
+
 def _measure_buffered(connection: ConnectionType) -> tuple[int, int]:
     tracemalloc.start()
     try:
         cursor = connection.cursor()
         maybe_await(cursor.execute(f"SELECT id, payload FROM {TABLE_NAME}"))
-        rows = maybe_await(cursor.fetchall())
-        row_count = len(rows)
-        del rows
+        row_count = _consume_with_fetchone(cursor)
         maybe_await(cursor.close())
         _, peak = tracemalloc.get_traced_memory()
         return row_count, peak
@@ -86,9 +97,7 @@ def _measure_stream(connection: ConnectionType) -> tuple[int, int]:
     try:
         cursor = connection.cursor(stream_results=True)
         maybe_await(cursor.execute(f"SELECT id, payload FROM {TABLE_NAME}"))
-        row_count = 0
-        while maybe_await(cursor.fetchone()) is not None:
-            row_count += 1
+        row_count = _consume_with_fetchone(cursor)
         assert cursor.rowcount == ROW_COUNT
         maybe_await(cursor.close())
         _, peak = tracemalloc.get_traced_memory()
@@ -100,19 +109,25 @@ def _measure_stream(connection: ConnectionType) -> tuple[int, int]:
 def _run_stream_memory_test(connection: ConnectionType) -> None:
     _create_table(connection)
     try:
+        # Both cursors are consumed row by row. Comparing fetchall() with
+        # fetchone() would mostly measure the list built by fetchall().
         buffered_rows, buffered_peak = _measure_buffered(connection)
         stream_rows, stream_peak = _measure_stream(connection)
 
         print(  # noqa: T201
-            f"\nBUFFERED peak: {buffered_peak / 1024 / 1024:.1f} MiB "
-            f"({buffered_rows} rows) | STREAM peak: "
+            f"\nBUFFERED (fetchone) peak: "
+            f"{buffered_peak / 1024 / 1024:.1f} MiB "
+            f"({buffered_rows} rows) | STREAM (fetchone) peak: "
             f"{stream_peak / 1024 / 1024:.1f} MiB ({stream_rows} rows)"
         )
 
         assert buffered_rows == ROW_COUNT
         assert stream_rows == ROW_COUNT
         assert buffered_peak > 10 * 1024 * 1024
-        assert stream_peak * 3 < buffered_peak
+        assert stream_peak * 3 < buffered_peak, (
+            f"stream peak {stream_peak} is not at least three times smaller "
+            f"than buffered peak {buffered_peak}"
+        )
     finally:
         _drop_table(connection)
 
