@@ -20,6 +20,7 @@ import ydb
 
 from .errors import DatabaseError
 from .errors import DataError
+from .errors import Error
 from .errors import IntegrityError
 from .errors import InternalError
 from .errors import NotSupportedError
@@ -34,6 +35,8 @@ def handle_ydb_errors(func: Callable) -> Callable:  # noqa: C901
         async def awrapper(*args: tuple, **kwargs: dict) -> Any:
             try:
                 return await func(*args, **kwargs)
+            except Error:
+                raise
             except (
                 ydb.issues.AlreadyExists,
                 ydb.issues.PreconditionFailed,
@@ -73,6 +76,8 @@ def handle_ydb_errors(func: Callable) -> Callable:  # noqa: C901
     def wrapper(*args: tuple, **kwargs: dict) -> Any:
         try:
             return func(*args, **kwargs)
+        except Error:
+            raise
         except (
             ydb.issues.AlreadyExists,
             ydb.issues.PreconditionFailed,
@@ -320,25 +325,32 @@ def _infer_ydb_type(value: Any) -> Any:
     return None
 
 
-def _wrap_value(value: Any) -> Any:
+def _wrap_value(name: str, value: Any) -> Any:
     """Wrap a Python value in ydb.TypedValue if a type can be inferred.
 
     ``ydb.TypedValue`` instances are returned as-is so callers can supply
     an explicit type for values whose type cannot be inferred automatically.
     """
-    if isinstance(value, ydb.TypedValue):
-        return value
     if value is None:
-        return value
-    ydb_type = _infer_ydb_type(value)
-    if ydb_type is not None:
-        return ydb.TypedValue(value, ydb_type)
-    message = (
-        "Could not infer YDB type for parameter of type "
-        f"{type(value).__name__}. "
-        "Wrap it in ydb.TypedValue to pass an explicit type."
-    )
-    raise TypeError(message)
+        return None
+    if not isinstance(value, ydb.TypedValue):
+        ydb_type = _infer_ydb_type(value)
+        if ydb_type is None:
+            message = (
+                "Could not infer YDB type for parameter of type "
+                f"{type(value).__name__}. "
+                "Wrap it in ydb.TypedValue to pass an explicit type."
+            )
+            raise TypeError(message)
+        value = ydb.TypedValue(value, ydb_type)
+    if (
+        value.value_type == ydb.PrimitiveType.Int64
+        and isinstance(value.value, int)
+        and not -(2**63) <= value.value < 2**63
+    ):
+        message = f"Parameter {name} is outside the Int64 range"
+        raise DataError(message)
+    return value
 
 
 def _extract_pyformat_placeholders(query: str) -> tuple[list[str], int]:
@@ -519,9 +531,43 @@ def convert_query_parameters(
 
     if isinstance(parameters, list | tuple):
         for i, value in enumerate(parameters, start=1):
-            converted_params[f"$p{i}"] = _wrap_value(value)
+            key = f"$p{i}"
+            converted_params[key] = _wrap_value(key, value)
     else:
         for name, value in parameters.items():
-            converted_params[f"${name}"] = _wrap_value(value)
+            key = f"${name}"
+            converted_params[key] = _wrap_value(key, value)
 
     return converted_query, converted_params
+
+
+def prepare_query_parameters(
+    query: str,
+    parameters: dict | list | tuple | None,
+    *,
+    pyformat: bool,
+    allow_native_bindings: bool = False,
+) -> tuple[str, dict | None]:
+    """Return the query and SDK bindings for the active parameter mode."""
+    if parameters is None:
+        return query, None
+    if pyformat:
+        # execute_scheme also accepts native $name bindings on a pyformat
+        # connection. Leave the query and its SDK values untouched.
+        if (
+            allow_native_bindings
+            and isinstance(parameters, dict)
+            and parameters
+            and all(
+                isinstance(key, str) and key.startswith("$")
+                for key in parameters
+            )
+        ):
+            return query, parameters
+        return convert_query_parameters(query, parameters)
+    if not isinstance(parameters, dict):
+        raise ProgrammingError(
+            "Native YDB parameters must be a dict. "
+            "Use pyformat=True with execute() for positional parameters."
+        )
+    return query, parameters

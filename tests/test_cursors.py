@@ -35,11 +35,15 @@ RESULT_SET_COUNT = 3
 class FakeSyncConnection:
     _tx_context = None
 
+    def _raise_if_closed(self) -> None: ...
+
     def _invalidate_session(self) -> None: ...
 
 
 class FakeAsyncConnection:
     _tx_context = None
+
+    def _raise_if_closed(self) -> None: ...
 
     async def _invalidate_session(self) -> None: ...
 
@@ -513,6 +517,21 @@ def _make_async_cursor(result_sets: list) -> AsyncStreamCursor:
 
 
 class TestStreamCursor:
+    def test_release_error_at_eof_finishes_cursor(self) -> None:
+        cursor = _make_sync_cursor(make_result_sets())
+        cursor.execute("SELECT 1")
+        cursor._session_pool.release.side_effect = RuntimeError("release")
+        with pytest.raises(ydb_dbapi.DatabaseError):
+            cursor.fetchall()
+
+        cursor._connection._unregister_stream_cursor.assert_called_with(cursor)
+        assert cursor._state == CursorStatus.finished
+        cursor._session_pool.release.side_effect = None
+        tx = cursor._session_pool.session.transaction.return_value
+        tx.execute.return_value = _SyncStream(make_result_sets())
+        cursor.execute("SELECT 1")
+        assert cursor.fetchall() == [(i, i) for i in range(RESULT_SET_LENGTH)]
+
     def _make_cursor(self, result_sets: list) -> StreamCursor:
         return _make_sync_cursor(result_sets)
 
@@ -661,6 +680,49 @@ class TestStreamCursor:
 
 
 class TestAsyncStreamCursor:
+    @pytest.mark.asyncio
+    async def test_cancel_while_discarding_failed_retry(self) -> None:
+        cursor = _make_async_cursor(make_result_sets())
+        pool = cursor._session_pool
+        deleting = asyncio.Event()
+        finish_delete = asyncio.Event()
+
+        async def delete() -> None:
+            deleting.set()
+            await finish_delete.wait()
+
+        pool.session.delete.side_effect = delete
+        pool.session.transaction.return_value.execute.side_effect = [
+            _BadSessionAsyncStream(),
+            _AsyncStream(make_result_sets()),
+        ]
+        task = asyncio.create_task(cursor.execute("SELECT 1"))
+        try:
+            await asyncio.wait_for(deleting.wait(), timeout=2)
+            task.cancel()
+            await asyncio.sleep(0)
+            task.cancel()
+        finally:
+            finish_delete.set()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+        pool.acquire.assert_awaited_once()
+        assert pool.released_sessions == [pool.session]
+        assert cursor._state == CursorStatus.finished
+
+    @pytest.mark.asyncio
+    async def test_first_read_failure_survives_release_failure(self) -> None:
+        cursor = _make_async_cursor(make_result_sets())
+        pool = cursor._session_pool
+        pool.session.transaction.return_value.execute.return_value = (
+            _FailingAsyncStream([])
+        )
+        pool.release.side_effect = RuntimeError("release failed")
+        with pytest.raises(ydb_dbapi.DataError, match="boom"):
+            await cursor.execute("SELECT 1")
+        pool.release.assert_awaited_once()
+
     def _make_cursor(self, result_sets: list) -> AsyncStreamCursor:
         return _make_async_cursor(result_sets)
 
@@ -854,6 +916,31 @@ class TestAsyncStreamCursor:
 
 
 class TestCloseStreams:
+    @pytest.mark.asyncio
+    async def test_release_failure_is_reported_after_closing_streams(
+        self,
+    ) -> None:
+        connection = object.__new__(AsyncConnection)
+        connection._tx_context = None
+        connection._current_cursor = None
+        connection._active_stream_cursors = set()
+        first = _make_async_cursor(make_result_sets())
+        second = _make_async_cursor(make_result_sets())
+        for cursor in (first, second):
+            cursor._connection = connection
+            await cursor.execute("SELECT 1")
+        failure = RuntimeError("release failed")
+        first._session_pool.release.side_effect = failure
+
+        with pytest.raises(ydb_dbapi.DatabaseError) as caught:
+            await connection.close_streams()
+
+        assert caught.value.__cause__ is failure
+        assert first.is_closed
+        assert second.is_closed
+        assert not connection._active_stream_cursors
+        second._session_pool.release.assert_awaited_once()
+
     def test_close_streams_closes_all_and_raises_first(self) -> None:
         first = mock.MagicMock()
         first.close.side_effect = ydb_dbapi.ProgrammingError("boom")
@@ -961,3 +1048,53 @@ class TestExecuteSchemePyformat:
             call = cursor._execute_generic_query.call_args
             assert call.kwargs["query"] == expected_query
             assert set(call.kwargs["parameters"]) == expected_keys
+
+
+class TestExecutePyformat:
+    def test_sync_buffered_cursor_converts_parameters(self) -> None:
+        cursor = TestExecuteSchemePyformat._make_sync_cursor()
+        cursor._connection._tx_context = None
+        cursor._execute_session_query = mock.MagicMock(return_value=[])
+
+        cursor.execute("SELECT %s", [1])
+
+        call = cursor._execute_session_query.call_args
+        assert call.kwargs["query"] == "SELECT $p1"
+        assert set(call.kwargs["parameters"]) == {"$p1"}
+
+    @pytest.mark.asyncio
+    async def test_async_buffered_cursor_converts_parameters(self) -> None:
+        cursor = TestExecuteSchemePyformat._make_async_cursor()
+        cursor._connection._tx_context = None
+        cursor._execute_session_query = mock.AsyncMock(return_value=[])
+
+        await cursor.execute("SELECT %s", [1])
+
+        call = cursor._execute_session_query.call_args
+        assert call.kwargs["query"] == "SELECT $p1"
+        assert set(call.kwargs["parameters"]) == {"$p1"}
+
+    def test_sync_stream_cursor_converts_parameters(self) -> None:
+        cursor = _make_sync_cursor(make_result_sets())
+        cursor._pyformat = True
+        try:
+            cursor.execute("SELECT %s", [1])
+
+            call = cursor._test_session.transaction.return_value.execute
+            assert call.call_args.kwargs["query"] == "SELECT $p1"
+            assert set(call.call_args.kwargs["parameters"]) == {"$p1"}
+        finally:
+            cursor.close()
+
+    @pytest.mark.asyncio
+    async def test_async_stream_cursor_converts_parameters(self) -> None:
+        cursor = _make_async_cursor(make_result_sets())
+        cursor._pyformat = True
+        try:
+            await cursor.execute("SELECT %s", [1])
+
+            call = cursor._test_session.transaction.return_value.execute
+            assert call.call_args.kwargs["query"] == "SELECT $p1"
+            assert set(call.call_args.kwargs["parameters"]) == {"$p1"}
+        finally:
+            await cursor.close()

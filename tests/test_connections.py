@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 from collections.abc import AsyncGenerator
 from collections.abc import Generator
 from contextlib import suppress
@@ -11,6 +12,7 @@ import ydb
 import ydb_dbapi as dbapi
 from sqlalchemy.util import await_only
 from sqlalchemy.util import greenlet_spawn
+from ydb.aio.query.base import AsyncResponseContextIterator
 
 
 def maybe_await(obj: callable) -> any:
@@ -20,6 +22,62 @@ def maybe_await(obj: callable) -> any:
 
 
 class BaseDBApiTestSuit:
+    def _check_connection_lifecycle(
+        self, connection: dbapi.Connection | dbapi.AsyncConnection
+    ) -> None:
+        connect = (
+            dbapi.async_connect
+            if isinstance(connection, dbapi.AsyncConnection)
+            else dbapi.connect
+        )
+        shared = maybe_await(
+            connect(ydb_session_pool=connection._session_pool)
+        )
+        try:
+            shared.set_isolation_level(dbapi.IsolationLevel.SERIALIZABLE)
+            maybe_await(shared.begin())
+            original_session = shared._session
+            original_tx = shared._tx_context
+            with pytest.raises(dbapi.ProgrammingError):
+                maybe_await(shared.begin())
+            assert shared._session is original_session
+            assert shared._tx_context is original_tx
+            maybe_await(shared.rollback())
+            buffered = shared.cursor()
+            stream = shared.cursor(stream_results=True)
+            maybe_await(buffered.execute("SELECT 1"))
+            maybe_await(shared.close())
+            for operation in (
+                shared.cursor,
+                shared.begin,
+                shared.commit,
+                shared.rollback,
+                shared.get_table_names,
+                buffered.fetchone,
+                lambda: buffered.execute("SELECT 2"),
+                lambda: stream.execute("SELECT 2"),
+            ):
+                with pytest.raises(dbapi.InterfaceError, match="closed"):
+                    maybe_await(operation())
+            sibling = connection.cursor()
+            maybe_await(sibling.execute("SELECT 42"))
+            assert sibling.fetchone() == (42,)
+            sibling.close()
+        finally:
+            maybe_await(shared.close())
+
+    def _check_buffered_parameter_error(
+        self, connection: dbapi.Connection | dbapi.AsyncConnection
+    ) -> None:
+        connection.pyformat = True
+        cursor = connection.cursor()
+        for execute in (cursor.execute, cursor.execute_scheme):
+            with pytest.raises(dbapi.DataError, match="Int64"):
+                maybe_await(execute("SELECT %s", [2**70]))
+            maybe_await(execute("SELECT %s", [42]))
+            assert cursor.fetchone() == (42,)
+        cursor.close()
+
     def _test_isolation_level_read_only(
         self,
         connection: dbapi.Connection,
@@ -627,6 +685,40 @@ class BaseDBApiTestSuit:
 
 
 class TestConnection(BaseDBApiTestSuit):
+    def test_connection_lifecycle(self, connection: dbapi.Connection) -> None:
+        self._check_connection_lifecycle(connection)
+
+    def test_buffered_parameter_error(
+        self, connection: dbapi.Connection
+    ) -> None:
+        self._check_buffered_parameter_error(connection)
+
+    @pytest.mark.parametrize("stream", [False, True])
+    def test_execute_scheme_native_bindings_on_pyformat_connection(
+        self, connection_kwargs: dict, stream: bool
+    ) -> None:
+        connection = dbapi.connect(**connection_kwargs, pyformat=True)
+        try:
+            with connection.cursor(stream_results=stream) as cursor:
+                cursor.execute_scheme(
+                    "DECLARE $value AS Int64; SELECT $value AS value",
+                    {"$value": ydb.TypedValue(42, ydb.PrimitiveType.Int64)},
+                )
+                assert cursor.fetchall() == [(42,)]
+        finally:
+            connection.close()
+
+    def test_begin_with_active_stream_preserves_guard_error(
+        self, connection: dbapi.Connection
+    ) -> None:
+        connection.set_isolation_level(dbapi.IsolationLevel.SERIALIZABLE)
+        connection.begin()
+        with connection.cursor(stream_results=True) as cursor:
+            cursor.execute("SELECT 1")
+            with pytest.raises(dbapi.ProgrammingError):
+                connection.begin()
+        connection.rollback()
+
     @pytest.fixture
     def connection(
         self, connection_kwargs: dict
@@ -770,6 +862,112 @@ class TestConnection(BaseDBApiTestSuit):
 
 
 class TestAsyncConnection(BaseDBApiTestSuit):
+    @pytest.mark.asyncio
+    async def test_connection_lifecycle(
+        self, connection: dbapi.AsyncConnection
+    ) -> None:
+        await greenlet_spawn(self._check_connection_lifecycle, connection)
+
+    @pytest.mark.asyncio
+    async def test_buffered_parameter_error(
+        self, connection: dbapi.AsyncConnection
+    ) -> None:
+        await greenlet_spawn(self._check_buffered_parameter_error, connection)
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("interactive", [False, True])
+    async def test_cancel_buffered_query(
+        self,
+        connection: dbapi.AsyncConnection,
+        monkeypatch: pytest.MonkeyPatch,
+        interactive: bool,
+    ) -> None:
+        if interactive:
+            connection.set_isolation_level(dbapi.IsolationLevel.SERIALIZABLE)
+            await connection.begin()
+        cursor = connection.cursor()
+        reading = asyncio.Event()
+
+        async def blocked_read(_: AsyncResponseContextIterator) -> None:
+            reading.set()
+            await asyncio.Future()
+
+        with monkeypatch.context() as patch:
+            patch.setattr(
+                AsyncResponseContextIterator, "__anext__", blocked_read
+            )
+            task = asyncio.create_task(cursor.execute("SELECT 1"))
+            await asyncio.wait_for(reading.wait(), timeout=5)
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+
+        assert connection._tx_context is None
+        await cursor.execute("SELECT 42")
+        assert cursor.fetchone() == (42,)
+        cursor.close()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("stream", [False, True])
+    async def test_execute_scheme_native_bindings_on_pyformat_connection(
+        self, connection_kwargs: dict, stream: bool
+    ) -> None:
+        connection = await dbapi.async_connect(
+            **connection_kwargs, pyformat=True
+        )
+        try:
+            async with connection.cursor(stream_results=stream) as cursor:
+                await cursor.execute_scheme(
+                    "DECLARE $value AS Int64; SELECT $value AS value",
+                    {"$value": ydb.TypedValue(42, ydb.PrimitiveType.Int64)},
+                )
+                rows = cursor.fetchall()
+                assert (await rows if iscoroutine(rows) else rows) == [(42,)]
+        finally:
+            await connection.close()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("first_read", [True, False])
+    async def test_cancel_transaction_read(
+        self,
+        connection: dbapi.AsyncConnection,
+        monkeypatch: pytest.MonkeyPatch,
+        first_read: bool,
+    ) -> None:
+        connection.set_isolation_level(dbapi.IsolationLevel.SERIALIZABLE)
+        await connection.begin()
+        async with connection.cursor(stream_results=True) as cursor:
+            if not first_read:
+                await cursor.execute("SELECT 1; SELECT 2")
+                with pytest.raises(dbapi.ProgrammingError):
+                    await connection.begin()
+            reading = asyncio.Event()
+
+            async def blocked_read(_: AsyncResponseContextIterator) -> None:
+                reading.set()
+                await asyncio.Future()
+
+            with monkeypatch.context() as patch:
+                patch.setattr(
+                    AsyncResponseContextIterator, "__anext__", blocked_read
+                )
+                operation = (
+                    cursor.execute("SELECT 1")
+                    if first_read
+                    else cursor.fetchall()
+                )
+                task = asyncio.create_task(operation)
+                await asyncio.wait_for(reading.wait(), timeout=5)
+                task.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await task
+
+            assert connection._session is None
+            assert connection._tx_context is None
+            await connection.rollback()
+            await cursor.execute("SELECT 42")
+            assert await cursor.fetchall() == [(42,)]
+
     @pytest_asyncio.fixture
     async def connection(
         self, connection_kwargs: dict

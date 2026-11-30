@@ -30,6 +30,10 @@ For TLS connections, pass PEM certificate contents as `bytes` through
 `root_certificates`, or use `root_certificates_path` to load them from a file.
 Shared session pools must match the connection API: `ydb.QuerySessionPool`
 for `connect()` and `ydb.aio.QuerySessionPool` for `async_connect()`.
+Closing a connection also makes its existing cursors unusable. A pool
+supplied by the caller remains available to other connections.
+Calling `begin()` again before committing or rolling back an interactive
+transaction raises `ProgrammingError`; the first transaction stays active.
 
 Usage of connection:
 
@@ -59,10 +63,10 @@ For `AsyncCursor`, `execute()` and `execute_scheme()` are awaited, while
 ## Stream cursors (server-side cursor)
 
 By default `execute()` fetches and buffers all result sets immediately.
-Pass `stream_results=True` to `cursor()` to keep the result on the server:
-the driver then fetches the next result set only when a `fetch*()` call
-needs it, so the whole result is never held in client memory. The session
-stays occupied until the stream is exhausted or the cursor is closed.
+With `cursor(stream_results=True)`, `execute()` reads the first result
+set and `fetch*()` reads the rest on demand. Use `fetchone()` or
+`fetchmany()` to process a large result incrementally. `fetchall()` still
+collects all remaining rows in a list.
 
 Sync:
 
@@ -83,7 +87,9 @@ Async:
 async with async_connection.cursor(stream_results=True) as cursor:
     await cursor.execute("SELECT id, val FROM table")
 
-    rows = await cursor.fetchall()
+    while batch := await cursor.fetchmany(100):
+        for row in batch:
+            print(row)
 ```
 
 `AsyncStreamCursor` differs from the buffered `AsyncCursor`: `execute()`,
@@ -101,11 +107,14 @@ Notes:
   consumed: it raises `ProgrammingError`. Fetch to the end or close the
   cursor first.
 - In an interactive transaction only one stream cursor may be active at a
-  time: `commit()`, `rollback()` and executing another query while a
+  time: `begin()`, `commit()`, `rollback()` and executing another query while a
   stream cursor is still streaming raise `ProgrammingError`.
 - Always close or fully drain the cursor; `with` and `async with` do this
-  automatically. Closing cancels the stream and returns the session to
-  the pool. If `execute()` is cancelled, the session is released as well.
+  automatically on exit. Outside an interactive transaction, closing an
+  unread stream cancels it and releases its session. In an interactive
+  transaction, closing drains the stream; the transaction keeps its session
+  until commit or rollback. Cancelling an async read invalidates that
+  transaction.
 - `pyformat=True` and query parameters work the same way as for buffered
   cursors.
 - For connection pools and SQLAlchemy dialects call
@@ -124,7 +133,9 @@ default connection mode (`pyformat=False`) uses YDB-style `$name`
 placeholders instead, so `%(name)s` and `%s` do not work unless
 `pyformat=True` is set explicitly. The driver will convert placeholders
 and infer YDB types from Python values automatically. The same conversion
-applies to `execute_scheme()`.
+applies to `execute_scheme()`. For compatibility, `execute_scheme()` also
+accepts native YDB queries with a mapping of `$`-prefixed parameter names
+on a `pyformat=True` connection; these bindings pass through unchanged.
 
 **Named parameters** — `%(name)s` with a `dict`:
 
@@ -160,7 +171,9 @@ The driver validates `pyformat` placeholders before executing the query:
 - named placeholders require a `dict` with bare keys like `{"id": 1}`;
 - positional placeholders require a `list` or `tuple`;
 - missing or extra parameters raise `ProgrammingError`;
-- keys starting with `$` are not allowed in `pyformat=True` mode.
+- keys starting with `$` are not allowed in `pyformat=True` mode;
+- integers must fit signed 64-bit `Int64`; out-of-range values raise
+  `DataError` (use `ydb.TypedValue` with `Uint64` for larger unsigned values).
 
 **Automatic type mapping:**
 

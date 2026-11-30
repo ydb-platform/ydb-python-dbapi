@@ -6,6 +6,7 @@ import functools
 import itertools
 from collections.abc import AsyncIterator
 from collections.abc import Callable
+from collections.abc import Coroutine
 from collections.abc import Generator
 from collections.abc import Iterator
 from collections.abc import Sequence
@@ -23,9 +24,9 @@ from .errors import DatabaseError
 from .errors import InterfaceError
 from .errors import ProgrammingError
 from .utils import CursorStatus
-from .utils import convert_query_parameters
 from .utils import handle_ydb_errors
 from .utils import maybe_get_current_trace_id
+from .utils import prepare_query_parameters
 
 if TYPE_CHECKING:
     from typing_extensions import Self
@@ -49,13 +50,17 @@ def _get_column_type(type_obj: Any) -> str:
     return str(ydb.convert.type_to_native(type_obj))
 
 
-def _as_ydb_parameters(parameters: ParametersType | None) -> dict | None:
-    if parameters is not None and not isinstance(parameters, dict):
-        raise ProgrammingError(
-            "Native YDB parameters must be a dict. "
-            "Use pyformat=True with execute() for positional parameters."
-        )
-    return parameters
+async def _complete_cleanup(cleanup: Coroutine[Any, Any, None]) -> None:
+    task = asyncio.create_task(cleanup)
+    try:
+        await asyncio.shield(task)
+    except asyncio.CancelledError:
+        while not task.done():
+            with contextlib.suppress(asyncio.CancelledError):
+                await asyncio.wait({task})
+        if not task.cancelled():
+            task.exception()
+        raise
 
 
 def invalidate_cursor_on_ydb_error(func: Callable) -> Callable:
@@ -68,8 +73,10 @@ def invalidate_cursor_on_ydb_error(func: Callable) -> Callable:
             try:
                 return await func(self, *args, **kwargs)
             except ydb.Error:
-                self._state = CursorStatus.finished
-                await self._invalidate_active_session()
+                if self._state == CursorStatus.running:
+                    self._state = CursorStatus.finished
+                    with contextlib.suppress(Exception):
+                        await self._invalidate_active_session()
                 raise
 
         return awrapper
@@ -79,14 +86,18 @@ def invalidate_cursor_on_ydb_error(func: Callable) -> Callable:
         try:
             return func(self, *args, **kwargs)
         except ydb.Error:
-            self._state = CursorStatus.finished
-            self._invalidate_active_session()
+            if self._state == CursorStatus.running:
+                self._state = CursorStatus.finished
+                with contextlib.suppress(Exception):
+                    self._invalidate_active_session()
             raise
 
     return wrapper
 
 
 class BufferedCursor:
+    _connection: Connection | AsyncConnection
+
     def __init__(self) -> None:
         self.arraysize: int = 1
         self._rows: Iterator | None = None
@@ -178,6 +189,7 @@ class BufferedCursor:
             raise InterfaceError(
                 "Could not perform operation: Cursor is closed."
             )
+        self._connection._raise_if_closed()
 
     @property
     def is_closed(self) -> bool:
@@ -194,6 +206,18 @@ class BufferedCursor:
 
     def _finish_query(self) -> None:
         self._state = CursorStatus.finished
+
+    @contextlib.contextmanager
+    def _buffered_query(self) -> Generator[None, None, None]:
+        self._begin_query()
+        try:
+            yield
+        except BaseException:
+            self._reset_result()
+            self._state = CursorStatus.finished
+            raise
+        else:
+            self._finish_query()
 
     def _fetchone_from_buffer(self) -> tuple | None:
         self._raise_if_closed()
@@ -217,6 +241,8 @@ class BufferedCursor:
 
 
 class Cursor(BufferedCursor):
+    _connection: Connection
+
     def __init__(
         self,
         connection: Connection,
@@ -348,17 +374,17 @@ class Cursor(BufferedCursor):
 
         query = self._append_table_path_prefix(query)
 
-        if self._pyformat and parameters is not None:
-            query, parameters = convert_query_parameters(query, parameters)
-
-        ydb_parameters = _as_ydb_parameters(parameters)
-        self._begin_query()
-
-        result_list = self._execute_generic_query(
-            query=query, parameters=ydb_parameters
+        query, ydb_parameters = prepare_query_parameters(
+            query,
+            parameters,
+            pyformat=self._pyformat,
+            allow_native_bindings=True,
         )
-        self._fill_buffer(result_list)
-        self._finish_query()
+        with self._buffered_query():
+            result_list = self._execute_generic_query(
+                query=query, parameters=ydb_parameters
+            )
+            self._fill_buffer(result_list)
 
     def execute(
         self,
@@ -372,25 +398,21 @@ class Cursor(BufferedCursor):
 
         query = self._append_table_path_prefix(query)
 
-        if self._pyformat and parameters is not None:
-            query, parameters = convert_query_parameters(query, parameters)
-
-        ydb_parameters = _as_ydb_parameters(parameters)
-        self._begin_query()
-
-        if self._tx_context is not None:
-            result_list = self._execute_transactional_query(
-                tx_context=self._tx_context,
-                query=query,
-                parameters=ydb_parameters,
-            )
-        else:
-            result_list = self._execute_session_query(
-                query=query, parameters=ydb_parameters
-            )
-
-        self._fill_buffer(result_list)
-        self._finish_query()
+        query, ydb_parameters = prepare_query_parameters(
+            query, parameters, pyformat=self._pyformat
+        )
+        with self._buffered_query():
+            if self._tx_context is not None:
+                result_list = self._execute_transactional_query(
+                    tx_context=self._tx_context,
+                    query=query,
+                    parameters=ydb_parameters,
+                )
+            else:
+                result_list = self._execute_session_query(
+                    query=query, parameters=ydb_parameters
+                )
+            self._fill_buffer(result_list)
 
     def executemany(
         self, query: str, seq_of_parameters: Sequence[ParametersType]
@@ -489,9 +511,11 @@ class StreamCursor(Cursor):
 
     def _finish_stream(self) -> None:
         self._stream = None
-        self._release_owned_session()
-        self._clear_current_cursor()
-        self._finish_query()
+        try:
+            self._release_owned_session()
+        finally:
+            self._clear_current_cursor()
+            self._finish_query()
 
     def _reset_result(self) -> None:
         super()._reset_result()
@@ -545,7 +569,6 @@ class StreamCursor(Cursor):
             self._finish_stream()
 
     @handle_ydb_errors
-    @invalidate_cursor_on_ydb_error
     def _execute_session_query_stream(
         self,
         query: str,
@@ -556,17 +579,12 @@ class StreamCursor(Cursor):
         def callee() -> (
             tuple[SyncResponseContextIterator, ydb.convert.ResultSet | None]
         ):
-            # A previous attempt may have failed while reading the first
-            # response; invalidate its session before acquiring a new one.
-            self._discard_owned_session()
-
             acquire_timeout = getattr(
                 self._retry_settings,
                 "max_session_acquire_timeout",
                 None,
             )
             session = self._session_pool.acquire(timeout=acquire_timeout)
-            handed_off = False
             try:
                 stream = session.transaction(self._tx_mode).execute(
                     query=query,
@@ -574,21 +592,20 @@ class StreamCursor(Cursor):
                     commit_tx=True,
                     settings=settings,
                 )
-                # Take ownership before reading the first response: if the
-                # read fails, the cursor (or the retry loop) invalidates the
-                # session instead of returning a possibly broken one to the
-                # pool.
-                self._session_owner = session
-                handed_off = True
-                # Read the first response inside the retry scope so a
-                # transient error (for example BadSession) is retried
-                # before any row is handed to the caller.
-                first_result_set = next(stream, None)
-                return stream, first_result_set
-            finally:
-                if not handed_off:
-                    with contextlib.suppress(Exception):
-                        self._session_pool.release(session)
+            except BaseException:
+                with contextlib.suppress(Exception):
+                    self._session_pool.release(session)
+                raise
+
+            self._session_owner = session
+            try:
+                return stream, next(stream, None)
+            except BaseException:
+                # Release this attempt's session before the SDK backs off.
+                with contextlib.suppress(Exception):
+                    self._discard_owned_session()
+
+                raise
 
         return retry_operation_sync(
             callee,
@@ -623,10 +640,9 @@ class StreamCursor(Cursor):
 
         query = self._append_table_path_prefix(query)
 
-        if self._pyformat and parameters is not None:
-            query, parameters = convert_query_parameters(query, parameters)
-
-        ydb_parameters = _as_ydb_parameters(parameters)
+        query, ydb_parameters = prepare_query_parameters(
+            query, parameters, pyformat=self._pyformat
+        )
         self._begin_query()
 
         try:
@@ -727,6 +743,8 @@ class StreamCursor(Cursor):
 
 
 class AsyncCursor(BufferedCursor):
+    _connection: AsyncConnection
+
     def __init__(
         self,
         connection: AsyncConnection,
@@ -775,9 +793,14 @@ class AsyncCursor(BufferedCursor):
         await self._connection._invalidate_session()
 
     async def _materialize(
-        self, stream: AsyncIterator[ydb.convert.ResultSet]
+        self, stream: AsyncResponseContextIterator
     ) -> list[ydb.convert.ResultSet]:
-        return [result_set async for result_set in stream]
+        try:
+            return [result_set async for result_set in stream]
+        except asyncio.CancelledError:
+            with contextlib.suppress(Exception):
+                stream.cancel()
+            raise
 
     @handle_ydb_errors
     @invalidate_cursor_on_ydb_error
@@ -837,14 +860,19 @@ class AsyncCursor(BufferedCursor):
         parameters: dict | None = None,
     ) -> list[ydb.convert.ResultSet]:
         settings = self._get_request_settings()
-        return await self._materialize(
-            await tx_context.execute(
-                query=query,
-                parameters=parameters,
-                commit_tx=False,
-                settings=settings,
+        try:
+            return await self._materialize(
+                await tx_context.execute(
+                    query=query,
+                    parameters=parameters,
+                    commit_tx=False,
+                    settings=settings,
+                )
             )
-        )
+        except asyncio.CancelledError:
+            with contextlib.suppress(Exception):
+                await _complete_cleanup(self._invalidate_active_session())
+            raise
 
     async def execute_scheme(
         self,
@@ -858,17 +886,17 @@ class AsyncCursor(BufferedCursor):
 
         query = self._append_table_path_prefix(query)
 
-        if self._pyformat and parameters is not None:
-            query, parameters = convert_query_parameters(query, parameters)
-
-        ydb_parameters = _as_ydb_parameters(parameters)
-        self._begin_query()
-
-        result_list = await self._execute_generic_query(
-            query=query, parameters=ydb_parameters
+        query, ydb_parameters = prepare_query_parameters(
+            query,
+            parameters,
+            pyformat=self._pyformat,
+            allow_native_bindings=True,
         )
-        self._fill_buffer(result_list)
-        self._finish_query()
+        with self._buffered_query():
+            result_list = await self._execute_generic_query(
+                query=query, parameters=ydb_parameters
+            )
+            self._fill_buffer(result_list)
 
     async def execute(
         self,
@@ -882,25 +910,21 @@ class AsyncCursor(BufferedCursor):
 
         query = self._append_table_path_prefix(query)
 
-        if self._pyformat and parameters is not None:
-            query, parameters = convert_query_parameters(query, parameters)
-
-        ydb_parameters = _as_ydb_parameters(parameters)
-        self._begin_query()
-
-        if self._tx_context is not None:
-            result_list = await self._execute_transactional_query(
-                tx_context=self._tx_context,
-                query=query,
-                parameters=ydb_parameters,
-            )
-        else:
-            result_list = await self._execute_session_query(
-                query=query, parameters=ydb_parameters
-            )
-
-        self._fill_buffer(result_list)
-        self._finish_query()
+        query, ydb_parameters = prepare_query_parameters(
+            query, parameters, pyformat=self._pyformat
+        )
+        with self._buffered_query():
+            if self._tx_context is not None:
+                result_list = await self._execute_transactional_query(
+                    tx_context=self._tx_context,
+                    query=query,
+                    parameters=ydb_parameters,
+                )
+            else:
+                result_list = await self._execute_session_query(
+                    query=query, parameters=ydb_parameters
+                )
+            self._fill_buffer(result_list)
 
     async def executemany(
         self, query: str, seq_of_parameters: Sequence[ParametersType]
@@ -930,6 +954,8 @@ class AsyncCursor(BufferedCursor):
 
 
 class AsyncStreamCursor(BufferedCursor):
+    _connection: AsyncConnection
+
     def __init__(
         self,
         connection: AsyncConnection,
@@ -967,9 +993,14 @@ class AsyncStreamCursor(BufferedCursor):
         return settings
 
     async def _materialize(
-        self, stream: AsyncIterator[ydb.convert.ResultSet]
+        self, stream: AsyncResponseContextIterator
     ) -> list[ydb.convert.ResultSet]:
-        return [result_set async for result_set in stream]
+        try:
+            return [result_set async for result_set in stream]
+        except asyncio.CancelledError:
+            with contextlib.suppress(Exception):
+                stream.cancel()
+            raise
 
     @handle_ydb_errors
     @invalidate_cursor_on_ydb_error
@@ -1006,32 +1037,27 @@ class AsyncStreamCursor(BufferedCursor):
 
         query = self._append_table_path_prefix(query)
 
-        if self._pyformat and parameters is not None:
-            query, parameters = convert_query_parameters(query, parameters)
-
-        ydb_parameters = _as_ydb_parameters(parameters)
-        self._begin_query()
-
-        result_list = await self._execute_generic_query(
-            query=query, parameters=ydb_parameters
+        query, ydb_parameters = prepare_query_parameters(
+            query,
+            parameters,
+            pyformat=self._pyformat,
+            allow_native_bindings=True,
         )
-        self._fill_buffer(result_list)
-        self._finish_query()
+        with self._buffered_query():
+            result_list = await self._execute_generic_query(
+                query=query, parameters=ydb_parameters
+            )
+            self._fill_buffer(result_list)
 
     @handle_ydb_errors
     async def _invalidate_active_session(self) -> None:
         self._clear_current_cursor()
         self._stream = None
         if self._session_owner is None:
-            await self._connection._invalidate_session()
+            await _complete_cleanup(self._connection._invalidate_session())
             return
 
-        session = self._session_owner
-        self._session_owner = None
-        try:
-            await session.delete()
-        finally:
-            await self._session_pool.release(session)
+        await self._discard_owned_session()
 
     def _clear_current_cursor(self) -> None:
         self._connection._clear_current_cursor(self)
@@ -1048,7 +1074,7 @@ class AsyncStreamCursor(BufferedCursor):
 
         session = self._session_owner
         self._session_owner = None
-        await self._session_pool.release(session)
+        await _complete_cleanup(self._session_pool.release(session))
 
     async def _discard_owned_session(self) -> None:
         if self._session_owner is None:
@@ -1056,24 +1082,39 @@ class AsyncStreamCursor(BufferedCursor):
 
         session = self._session_owner
         self._session_owner = None
-        try:
-            await session.delete()
-        finally:
-            await self._session_pool.release(session)
 
-    async def _discard_owned_session_safely(self) -> None:
-        # Cleanup is wrapped in shield: if the task is cancelled again while
-        # the session is being deleted/released, the release still completes.
-        if self._session_owner is None:
-            return
-        with contextlib.suppress(Exception, asyncio.CancelledError):
-            await asyncio.shield(self._discard_owned_session())
+        async def discard() -> None:
+            try:
+                # The SDK can cancel deletion of an already dead session.
+                # The caller's cancellation is handled by _complete_cleanup.
+                with contextlib.suppress(asyncio.CancelledError):
+                    await session.delete()
+            finally:
+                await self._session_pool.release(session)
+
+        await _complete_cleanup(discard())
+
+    async def _abort_stream(self, *, invalidate_transaction: bool) -> None:
+        if self._stream is not None:
+            with contextlib.suppress(Exception):
+                self._stream.cancel()
+            self._stream = None
+        self._clear_current_cursor()
+        self._state = CursorStatus.finished
+        # Called while unwinding another exception; keep the original.
+        with contextlib.suppress(Exception):
+            if invalidate_transaction:
+                await _complete_cleanup(self._connection._invalidate_session())
+            else:
+                await self._discard_owned_session()
 
     async def _finish_stream(self) -> None:
         self._stream = None
-        await self._release_owned_session()
-        self._clear_current_cursor()
-        self._finish_query()
+        try:
+            await self._release_owned_session()
+        finally:
+            self._clear_current_cursor()
+            self._finish_query()
 
     def _reset_result(self) -> None:
         super()._reset_result()
@@ -1112,6 +1153,11 @@ class AsyncStreamCursor(BufferedCursor):
 
         try:
             result_set = await self._stream.__anext__()
+        except asyncio.CancelledError:
+            await self._abort_stream(
+                invalidate_transaction=self._session_owner is None
+            )
+            raise
         except StopAsyncIteration:
             await self._finish_stream()
             return False
@@ -1127,7 +1173,6 @@ class AsyncStreamCursor(BufferedCursor):
             await self._finish_stream()
 
     @handle_ydb_errors
-    @invalidate_cursor_on_ydb_error
     async def _execute_session_query_stream(
         self,
         query: str,
@@ -1138,17 +1183,12 @@ class AsyncStreamCursor(BufferedCursor):
         async def callee() -> (
             tuple[AsyncResponseContextIterator, ydb.convert.ResultSet | None]
         ):
-            # A previous attempt may have failed while reading the first
-            # response; invalidate its session before acquiring a new one.
-            await self._discard_owned_session_safely()
-
             acquire_timeout = getattr(
                 self._retry_settings,
                 "max_session_acquire_timeout",
                 None,
             )
             session = await self._session_pool.acquire(timeout=acquire_timeout)
-            handed_off = False
             try:
                 stream = await session.transaction(self._tx_mode).execute(
                     query=query,
@@ -1156,28 +1196,23 @@ class AsyncStreamCursor(BufferedCursor):
                     commit_tx=True,
                     settings=settings,
                 )
-                # Take ownership before reading the first response: if the
-                # read fails, the cursor (or the retry loop) invalidates the
-                # session instead of returning a possibly broken one to the
-                # pool.
-                self._session_owner = session
-                handed_off = True
-                # Read the first response inside the retry scope so a
-                # transient error (for example BadSession) is retried
-                # before any row is handed to the caller.
-                try:
-                    first_result_set = await stream.__anext__()
-                except StopAsyncIteration:
-                    first_result_set = None
-                return stream, first_result_set
-            finally:
-                if not handed_off:
-                    # The session must be released even if the task is
-                    # cancelled before ownership is handed to the cursor.
-                    with contextlib.suppress(Exception):
-                        await asyncio.shield(
-                            self._session_pool.release(session)
-                        )
+            except BaseException:
+                with contextlib.suppress(Exception):
+                    await _complete_cleanup(
+                        self._session_pool.release(session)
+                    )
+                raise
+
+            self._session_owner = session
+            try:
+                first_result_set = await stream.__anext__()
+            except StopAsyncIteration:
+                first_result_set = None
+            except BaseException:
+                with contextlib.suppress(Exception):
+                    await self._discard_owned_session()
+                raise
+            return stream, first_result_set
 
         return await retry_operation_async(
             callee,
@@ -1218,19 +1253,20 @@ class AsyncStreamCursor(BufferedCursor):
 
         query = self._append_table_path_prefix(query)
 
-        if self._pyformat and parameters is not None:
-            query, parameters = convert_query_parameters(query, parameters)
-
-        ydb_parameters = _as_ydb_parameters(parameters)
+        query, ydb_parameters = prepare_query_parameters(
+            query, parameters, pyformat=self._pyformat
+        )
         self._begin_query()
 
+        tx_context = self._tx_context
         try:
-            if self._tx_context is not None:
+            if tx_context is not None:
                 self._stream = await self._execute_transactional_query_stream(
-                    tx_context=self._tx_context,
+                    tx_context=tx_context,
                     query=query,
                     parameters=ydb_parameters,
                 )
+                self._connection._raise_if_closed()
                 self._register_current_cursor()
                 await self._prime_stream()
             else:
@@ -1241,6 +1277,7 @@ class AsyncStreamCursor(BufferedCursor):
                     query=query,
                     parameters=ydb_parameters,
                 )
+                self._connection._raise_if_closed()
                 self._register_current_cursor()
                 if first_result_set is None:
                     await self._finish_stream()
@@ -1249,13 +1286,11 @@ class AsyncStreamCursor(BufferedCursor):
                         first_result_set, replace_current=False
                     )
         except BaseException:
-            if self._stream is not None:
-                with contextlib.suppress(Exception):
-                    self._stream.cancel()
-                self._stream = None
-            await self._discard_owned_session_safely()
-            self._clear_current_cursor()
-            self._state = CursorStatus.finished
+            if self._state == CursorStatus.running:
+                await self._abort_stream(
+                    invalidate_transaction=tx_context is not None
+                    and self._tx_context is tx_context
+                )
             raise
 
     async def fetchone(self) -> tuple | None:
@@ -1308,16 +1343,19 @@ class AsyncStreamCursor(BufferedCursor):
                         self._stream.cancel()
                     self._finalize_rowcount()
                     self._stream = None
-                    await self._discard_owned_session_safely()
+                    await self._discard_owned_session()
                 elif self._stream is not None:
-                    async with self._stream:
-                        pass
+                    try:
+                        async with self._stream:
+                            pass
+                    except (asyncio.CancelledError, ydb.Error):
+                        await self._abort_stream(invalidate_transaction=True)
+                        raise
                     await self._finish_stream()
                 else:
                     await self._release_owned_session()
                     self._clear_current_cursor()
         finally:
-            await self._discard_owned_session_safely()
             self._stream = None
             self._session_owner = None
             self._clear_current_cursor()

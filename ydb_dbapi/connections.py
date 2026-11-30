@@ -1,10 +1,15 @@
 from __future__ import annotations
 
+import functools
 import posixpath
 from abc import ABC
 from abc import abstractmethod
+from collections.abc import Callable
+from collections.abc import Generator
 from collections.abc import Sequence
+from contextlib import contextmanager
 from enum import Enum
+from inspect import iscoroutinefunction
 from typing import Any
 from typing import Literal
 from typing import NamedTuple
@@ -75,7 +80,47 @@ _ydb_isolation_settings_map = {
 }
 
 
+def _open_sdk_operation(func: Callable) -> Callable:
+    """Check the DB-API lifecycle before translating SDK exceptions."""
+    operation = handle_ydb_errors(func)
+    if iscoroutinefunction(func):
+
+        @functools.wraps(func)
+        async def async_call(
+            self: BaseConnection, *args: Any, **kwargs: Any
+        ) -> Any:
+            self._raise_if_closed()
+            return await operation(self, *args, **kwargs)
+
+        return async_call
+
+    @functools.wraps(func)
+    def call(self: BaseConnection, *args: Any, **kwargs: Any) -> Any:
+        self._raise_if_closed()
+        return operation(self, *args, **kwargs)
+
+    return call
+
+
 class BaseConnection(ABC):
+    _closed = False
+    _begin_pending = False
+
+    def _raise_if_closed(self) -> None:
+        if self._closed:
+            raise InterfaceError("Connection is closed.")
+
+    @contextmanager
+    def _starting_transaction(self) -> Generator[None, None, None]:
+        self._raise_if_closed()
+        if self._begin_pending or self._tx_context is not None:
+            raise ProgrammingError("A transaction is already active.")
+        self._begin_pending = True
+        try:
+            yield
+        finally:
+            self._begin_pending = False
+
     def __init__(
         self,
         host: str = "",
@@ -288,7 +333,11 @@ class Connection(BaseConnection):
     @overload
     def cursor(self, stream_results: Literal[True]) -> StreamCursor: ...
 
+    @overload
+    def cursor(self, stream_results: bool) -> Cursor | StreamCursor: ...
+
     def cursor(self, stream_results: bool = False) -> Cursor | StreamCursor:
+        self._raise_if_closed()
         cursor_cls = (
             self._stream_cursor_cls if stream_results else self._cursor_cls
         )
@@ -303,6 +352,7 @@ class Connection(BaseConnection):
         )
 
     def wait_ready(self, timeout: int = 10) -> None:
+        self._raise_if_closed()
         try:
             self._driver.wait(timeout, fail_fast=True)
         except ydb.Error as e:
@@ -315,15 +365,24 @@ class Connection(BaseConnection):
             )
             raise InterfaceError(msg) from e
 
-    @handle_ydb_errors
     def begin(self) -> None:
         self._raise_if_current_cursor_running()
-        self._tx_context = None
+        with self._starting_transaction():
+            self._begin()
+
+    @handle_ydb_errors
+    def _begin(self) -> None:
         if self.interactive_transaction:
-            self._session = self._session_pool.acquire()
-            self._tx_context = self._session.transaction(self._tx_mode)
+            session = self._session_pool.acquire()
+            try:
+                self._tx_context = session.transaction(self._tx_mode)
+            except BaseException:
+                self._session_pool.release(session)
+                raise
+            self._session = session
 
     def commit(self) -> None:
+        self._raise_if_closed()
         self._raise_if_current_cursor_running()
         try:
             self._commit()
@@ -341,6 +400,7 @@ class Connection(BaseConnection):
             self._session = None
 
     def rollback(self) -> None:
+        self._raise_if_closed()
         self._raise_if_current_cursor_running()
         try:
             self._rollback()
@@ -378,11 +438,14 @@ class Connection(BaseConnection):
 
     @handle_ydb_errors
     def close(self) -> None:
+        if self._closed:
+            return
+        self._closed = True
         try:
             self.close_streams()
         finally:
             try:
-                self.rollback()
+                self._rollback()
             finally:
                 self._tx_context = None
 
@@ -394,7 +457,7 @@ class Connection(BaseConnection):
                     self._session_pool.stop()
                     self._driver.stop()
 
-    @handle_ydb_errors
+    @_open_sdk_operation
     def describe(self, table_path: str) -> ydb.TableSchemeEntry:
         settings = self._get_request_settings()
 
@@ -406,14 +469,14 @@ class Connection(BaseConnection):
             settings=settings,
         )
 
-    @handle_ydb_errors
+    @_open_sdk_operation
     def check_exists(self, table_path: str) -> bool:
         abs_table_path = posixpath.join(
             self.database, self.table_path_prefix, table_path
         )
         return self._check_path_exists(abs_table_path)
 
-    @handle_ydb_errors
+    @_open_sdk_operation
     def get_table_names(self) -> list[str]:
         abs_dir_path = posixpath.join(self.database, self.table_path_prefix)
         names = self._get_entity_names(
@@ -422,7 +485,7 @@ class Connection(BaseConnection):
         )
         return [posixpath.relpath(path, abs_dir_path) for path in names]
 
-    @handle_ydb_errors
+    @_open_sdk_operation
     def get_view_names(self) -> list[str]:
         abs_dir_path = posixpath.join(self.database, self.table_path_prefix)
         names = self._get_entity_names(
@@ -466,7 +529,7 @@ class Connection(BaseConnection):
                 result.extend(self._get_entity_names(child_abs_path, etypes))
         return result
 
-    @handle_ydb_errors
+    @_open_sdk_operation
     def bulk_upsert(
         self,
         table_name: str,
@@ -579,9 +642,15 @@ class AsyncConnection(BaseConnection):
     @overload
     def cursor(self, stream_results: Literal[True]) -> AsyncStreamCursor: ...
 
+    @overload
+    def cursor(
+        self, stream_results: bool
+    ) -> AsyncCursor | AsyncStreamCursor: ...
+
     def cursor(
         self, stream_results: bool = False
     ) -> AsyncCursor | AsyncStreamCursor:
+        self._raise_if_closed()
         cursor_cls = (
             self._stream_cursor_cls if stream_results else self._cursor_cls
         )
@@ -596,6 +665,7 @@ class AsyncConnection(BaseConnection):
         )
 
     async def wait_ready(self, timeout: int = 10) -> None:
+        self._raise_if_closed()
         try:
             await self._driver.wait(timeout, fail_fast=True)
         except ydb.Error as e:
@@ -608,15 +678,25 @@ class AsyncConnection(BaseConnection):
             )
             raise InterfaceError(msg) from e
 
-    @handle_ydb_errors
     async def begin(self) -> None:
         self._raise_if_current_cursor_running()
-        self._tx_context = None
+        with self._starting_transaction():
+            await self._begin()
+
+    @handle_ydb_errors
+    async def _begin(self) -> None:
         if self.interactive_transaction:
-            self._session = await self._session_pool.acquire()
-            self._tx_context = self._session.transaction(self._tx_mode)
+            session = await self._session_pool.acquire()
+            try:
+                self._raise_if_closed()
+                self._tx_context = session.transaction(self._tx_mode)
+            except BaseException:
+                await self._session_pool.release(session)
+                raise
+            self._session = session
 
     async def commit(self) -> None:
+        self._raise_if_closed()
         self._raise_if_current_cursor_running()
         try:
             await self._commit()
@@ -634,6 +714,7 @@ class AsyncConnection(BaseConnection):
             self._session = None
 
     async def rollback(self) -> None:
+        self._raise_if_closed()
         self._raise_if_current_cursor_running()
         try:
             await self._rollback()
@@ -673,11 +754,14 @@ class AsyncConnection(BaseConnection):
 
     @handle_ydb_errors
     async def close(self) -> None:
+        if self._closed:
+            return
+        self._closed = True
         try:
             await self.close_streams()
         finally:
             try:
-                await self.rollback()
+                await self._rollback()
             finally:
                 self._tx_context = None
 
@@ -689,7 +773,7 @@ class AsyncConnection(BaseConnection):
                     await self._session_pool.stop()
                     await self._driver.stop()
 
-    @handle_ydb_errors
+    @_open_sdk_operation
     async def describe(self, table_path: str) -> ydb.TableSchemeEntry:
         settings = self._get_request_settings()
 
@@ -701,14 +785,14 @@ class AsyncConnection(BaseConnection):
             settings=settings,
         )
 
-    @handle_ydb_errors
+    @_open_sdk_operation
     async def check_exists(self, table_path: str) -> bool:
         abs_table_path = posixpath.join(
             self.database, self.table_path_prefix, table_path
         )
         return await self._check_path_exists(abs_table_path)
 
-    @handle_ydb_errors
+    @_open_sdk_operation
     async def get_table_names(self) -> list[str]:
         abs_dir_path = posixpath.join(self.database, self.table_path_prefix)
         names = await self._get_entity_names(
@@ -717,7 +801,7 @@ class AsyncConnection(BaseConnection):
         )
         return [posixpath.relpath(path, abs_dir_path) for path in names]
 
-    @handle_ydb_errors
+    @_open_sdk_operation
     async def get_view_names(self) -> list[str]:
         abs_dir_path = posixpath.join(self.database, self.table_path_prefix)
         names = await self._get_entity_names(
@@ -765,7 +849,7 @@ class AsyncConnection(BaseConnection):
                 )
         return result
 
-    @handle_ydb_errors
+    @_open_sdk_operation
     async def bulk_upsert(
         self,
         table_name: str,
@@ -790,11 +874,11 @@ class AsyncConnection(BaseConnection):
     @handle_ydb_errors
     async def _invalidate_session(self) -> None:
         self._clear_current_cursor()
-        if self._tx_context:
-            self._tx_context = None
-        if self._session:
-            await self._session_pool.release(self._session)
-            self._session = None
+        self._tx_context = None
+        session = self._session
+        self._session = None
+        if session is not None:
+            await self._session_pool.release(session)
 
     def _set_current_cursor(self, cursor: AsyncStreamCursor) -> None:
         self._current_cursor = cursor

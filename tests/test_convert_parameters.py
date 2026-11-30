@@ -5,8 +5,10 @@ import decimal
 
 import pytest
 import ydb
+from ydb_dbapi.errors import DataError
 from ydb_dbapi.errors import ProgrammingError
 from ydb_dbapi.utils import convert_query_parameters
+from ydb_dbapi.utils import prepare_query_parameters
 
 
 class TestNamedStyle:
@@ -225,3 +227,91 @@ class TestPositionalStyle:
     def test_positional_extra_args_raises(self):
         with pytest.raises(ProgrammingError, match="expected 1, got 2"):
             convert_query_parameters("SELECT %s", [1, 2])
+
+
+class TestInt64Range:
+    """Out-of-range integers fail before reaching the SDK."""
+
+    @pytest.mark.parametrize("value", [-(2**63), 2**63 - 1])
+    def test_boundary_values_are_allowed(self, value: int):
+        _, p = convert_query_parameters("SELECT %(x)s", {"x": value})
+        assert p["$x"] == ydb.TypedValue(value, ydb.PrimitiveType.Int64)
+
+    @pytest.mark.parametrize("value", [-(2**63) - 1, 2**63])
+    def test_named_out_of_range_raises_data_error(self, value: int):
+        with pytest.raises(DataError, match=r"Parameter \$x is outside"):
+            convert_query_parameters("SELECT %(x)s", {"x": value})
+
+    def test_positional_out_of_range_reports_generated_name(self):
+        with pytest.raises(DataError, match=r"Parameter \$p2 is outside"):
+            convert_query_parameters("SELECT %s, %s", [1, 2**63])
+
+    def test_explicit_int64_out_of_range_raises_data_error(self):
+        tv = ydb.TypedValue(2**63, ydb.PrimitiveType.Int64)
+        with pytest.raises(DataError, match=r"Parameter \$x is outside"):
+            convert_query_parameters("SELECT %(x)s", {"x": tv})
+
+    def test_explicit_uint64_out_of_int64_range_is_allowed(self):
+        tv = ydb.TypedValue(2**63, ydb.PrimitiveType.Uint64)
+        _, p = convert_query_parameters("SELECT %(x)s", {"x": tv})
+        assert p["$x"] is tv
+
+
+class TestPrepareQueryParameters:
+    """Select between pyformat conversion and native SDK parameters."""
+
+    def test_missing_parameters_are_passed_as_none(self):
+        assert prepare_query_parameters("SELECT 1", None, pyformat=True) == (
+            "SELECT 1",
+            None,
+        )
+        assert prepare_query_parameters("SELECT 1", None, pyformat=False) == (
+            "SELECT 1",
+            None,
+        )
+
+    def test_pyformat_converts_named_parameters(self):
+        query, params = prepare_query_parameters(
+            "SELECT %(x)s", {"x": 1}, pyformat=True
+        )
+        assert query == "SELECT $x"
+        assert params["$x"] == ydb.TypedValue(1, ydb.PrimitiveType.Int64)
+
+    def test_pyformat_converts_positional_parameters(self):
+        query, params = prepare_query_parameters(
+            "SELECT %s", [1], pyformat=True
+        )
+        assert query == "SELECT $p1"
+        assert params["$p1"] == ydb.TypedValue(1, ydb.PrimitiveType.Int64)
+
+    def test_native_parameters_are_passed_through(self):
+        native = {"$x": ydb.TypedValue(1, ydb.PrimitiveType.Int64)}
+        query, params = prepare_query_parameters(
+            "SELECT $x", native, pyformat=False
+        )
+        assert query == "SELECT $x"
+        assert params is native
+
+    def test_native_parameters_must_be_a_dict(self):
+        with pytest.raises(
+            ProgrammingError, match="Native YDB parameters must be a dict"
+        ):
+            prepare_query_parameters("SELECT $p1", [1], pyformat=False)
+
+    def test_scheme_accepts_native_bindings_with_pyformat(self):
+        native = {"$x": ydb.TypedValue(1, ydb.PrimitiveType.Int64)}
+        query, params = prepare_query_parameters(
+            "SELECT $x",
+            native,
+            pyformat=True,
+            allow_native_bindings=True,
+        )
+        assert query == "SELECT $x"
+        assert params is native
+
+    def test_execute_rejects_native_bindings_with_pyformat(self):
+        native = {"$x": ydb.TypedValue(1, ydb.PrimitiveType.Int64)}
+        with pytest.raises(
+            ProgrammingError, match="must not start with '\\$'"
+        ):
+            prepare_query_parameters("SELECT %(x)s", native, pyformat=True)
