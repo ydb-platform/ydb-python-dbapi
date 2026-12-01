@@ -705,6 +705,8 @@ class TestConnection(BaseDBApiTestSuit):
                     {"$value": ydb.TypedValue(42, ydb.PrimitiveType.Int64)},
                 )
                 assert cursor.fetchall() == [(42,)]
+                cursor.execute_scheme("SELECT '100% and 100%%' AS value", {})
+                assert cursor.fetchall() == [(b"100% and 100%%",)]
         finally:
             connection.close()
 
@@ -923,6 +925,13 @@ class TestAsyncConnection(BaseDBApiTestSuit):
                 )
                 rows = cursor.fetchall()
                 assert (await rows if iscoroutine(rows) else rows) == [(42,)]
+                await cursor.execute_scheme(
+                    "SELECT '100% and 100%%' AS value", {}
+                )
+                rows = cursor.fetchall()
+                assert (await rows if iscoroutine(rows) else rows) == [
+                    (b"100% and 100%%",)
+                ]
         finally:
             await connection.close()
 
@@ -967,6 +976,78 @@ class TestAsyncConnection(BaseDBApiTestSuit):
             await connection.rollback()
             await cursor.execute("SELECT 42")
             assert await cursor.fetchall() == [(42,)]
+
+    @pytest.mark.asyncio
+    async def test_cancel_close_streams_in_transaction(
+        self,
+        connection: dbapi.AsyncConnection,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        connection.set_isolation_level(dbapi.IsolationLevel.SERIALIZABLE)
+        await connection.begin()
+        async with connection.cursor(stream_results=True) as cursor:
+            await cursor.execute("SELECT 1; SELECT 2")
+            reading = asyncio.Event()
+
+            async def blocked_read(_: AsyncResponseContextIterator) -> None:
+                reading.set()
+                await asyncio.Future()
+
+            with monkeypatch.context() as patch:
+                patch.setattr(
+                    AsyncResponseContextIterator, "__anext__", blocked_read
+                )
+                task = asyncio.create_task(connection.close_streams())
+                await asyncio.wait_for(reading.wait(), timeout=5)
+                task.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await task
+
+            assert cursor.is_closed
+            assert connection._session is None
+            assert connection._tx_context is None
+            await connection.rollback()
+
+    @pytest.mark.asyncio
+    async def test_cancel_connection_close_releases_all_streams(
+        self,
+        connection: dbapi.AsyncConnection,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        pool = connection._session_pool
+        shared = await dbapi.async_connect(ydb_session_pool=pool)
+        cursors = [shared.cursor(stream_results=True) for _ in range(2)]
+        try:
+            for cursor in cursors:
+                await cursor.execute("SELECT 1")
+            first = next(iter(shared._active_stream_cursors))
+            first_session = first._session_owner
+            releasing = asyncio.Event()
+            finish_release = asyncio.Event()
+            release = pool.release
+
+            async def blocked_release(session: ydb.aio.QuerySession) -> None:
+                if session is first_session:
+                    releasing.set()
+                    await finish_release.wait()
+                await release(session)
+
+            with monkeypatch.context() as patch:
+                patch.setattr(pool, "release", blocked_release)
+                task = asyncio.create_task(shared.close())
+                await asyncio.wait_for(releasing.wait(), timeout=5)
+                task.cancel()
+                finish_release.set()
+                with pytest.raises(asyncio.CancelledError):
+                    await task
+
+            await shared.close()
+            assert all(cursor.is_closed for cursor in cursors)
+            assert not shared._active_stream_cursors
+        finally:
+            for cursor in cursors:
+                await cursor.close()
+            await shared.close()
 
     @pytest_asyncio.fixture
     async def connection(

@@ -122,6 +122,7 @@ Notes:
   async_connection.close_streams()`) before returning a connection to the
   pool. It closes every still-active stream cursor; even if one of them
   fails, the rest are closed and the first error is re-raised afterwards.
+  Async cancellation also propagates after the remaining cursors are closed.
 
 ## Query parameters
 
@@ -134,8 +135,9 @@ placeholders instead, so `%(name)s` and `%s` do not work unless
 `pyformat=True` is set explicitly. The driver will convert placeholders
 and infer YDB types from Python values automatically. The same conversion
 applies to `execute_scheme()`. For compatibility, `execute_scheme()` also
-accepts native YDB queries with a mapping of `$`-prefixed parameter names
-on a `pyformat=True` connection; these bindings pass through unchanged.
+accepts native YDB queries with an empty mapping or a mapping of
+`$`-prefixed parameter names on a `pyformat=True` connection. The YQL
+and bindings pass through unchanged.
 
 **Named parameters** — `%(name)s` with a `dict`:
 

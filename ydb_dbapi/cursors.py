@@ -1346,7 +1346,9 @@ class AsyncStreamCursor(BufferedCursor):
                     await self._discard_owned_session()
                 elif self._stream is not None:
                     try:
-                        async with self._stream:
+                        # The SDK context manager suppresses errors while
+                        # draining. Let them reach the transaction cleanup.
+                        async for _ in self._stream:
                             pass
                     except (asyncio.CancelledError, ydb.Error):
                         await self._abort_stream(invalidate_transaction=True)

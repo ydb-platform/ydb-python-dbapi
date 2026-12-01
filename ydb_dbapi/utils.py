@@ -552,12 +552,11 @@ def prepare_query_parameters(
     if parameters is None:
         return query, None
     if pyformat:
-        # execute_scheme also accepts native $name bindings on a pyformat
-        # connection. Leave the query and its SDK values untouched.
+        # execute_scheme accepts an empty native mapping as well as native
+        # $name bindings. Leave native YQL and its SDK values untouched.
         if (
             allow_native_bindings
             and isinstance(parameters, dict)
-            and parameters
             and all(
                 isinstance(key, str) and key.startswith("$")
                 for key in parameters

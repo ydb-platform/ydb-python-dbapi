@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import functools
 import posixpath
 from abc import ABC
@@ -27,6 +28,7 @@ from .cursors import AsyncCursor
 from .cursors import AsyncStreamCursor
 from .cursors import Cursor
 from .cursors import StreamCursor
+from .cursors import _complete_cleanup
 from .errors import InterfaceError
 from .errors import InternalError
 from .errors import NotSupportedError
@@ -743,12 +745,19 @@ class AsyncConnection(BaseConnection):
 
     async def close_streams(self) -> None:
         first_error: Exception | None = None
+        cancellation: asyncio.CancelledError | None = None
         for cursor in list(self._active_stream_cursors):
-            error = await self._close_stream_cursor(cursor)
+            try:
+                error = await self._close_stream_cursor(cursor)
+            except asyncio.CancelledError as exc:
+                cancellation = exc
+                continue
             if first_error is None and error is not None:
                 first_error = error
         self._active_stream_cursors.clear()
         self._clear_current_cursor()
+        if cancellation is not None:
+            raise cancellation
         if first_error is not None:
             raise first_error
 
@@ -760,18 +769,21 @@ class AsyncConnection(BaseConnection):
         try:
             await self.close_streams()
         finally:
-            try:
-                await self._rollback()
-            finally:
-                self._tx_context = None
+            await _complete_cleanup(self._close_resources())
 
-                if self._session:
-                    await self._session_pool.release(self._session)
-                    self._session = None
+    async def _close_resources(self) -> None:
+        try:
+            await self._rollback()
+        finally:
+            self._tx_context = None
 
-                if not self._shared_session_pool:
-                    await self._session_pool.stop()
-                    await self._driver.stop()
+            if self._session:
+                await self._session_pool.release(self._session)
+                self._session = None
+
+            if not self._shared_session_pool:
+                await self._session_pool.stop()
+                await self._driver.stop()
 
     @_open_sdk_operation
     async def describe(self, table_path: str) -> ydb.TableSchemeEntry:
