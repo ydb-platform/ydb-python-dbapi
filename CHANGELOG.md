@@ -1,3 +1,4 @@
+* Support Strict Serializable Read-Write transactions and commit timestamps
 * Raise the minimum supported versions to Python 3.10 and YDB SDK 3.30.0
 
 ## 0.1.24 ##

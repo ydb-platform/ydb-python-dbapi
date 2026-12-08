@@ -31,6 +31,7 @@ from .version import VERSION
 
 class IsolationLevel(str, Enum):
     SERIALIZABLE = "SERIALIZABLE"
+    STRICT_SERIALIZABLE = "STRICT SERIALIZABLE"
     ONLINE_READONLY = "ONLINE READONLY"
     ONLINE_READONLY_INCONSISTENT = "ONLINE READONLY INCONSISTENT"
     STALE_READONLY = "STALE READONLY"
@@ -68,6 +69,14 @@ _ydb_isolation_settings_map = {
         ydb.QuerySnapshotReadWrite(), interactive=True
     ),
 }
+
+_strict_serializable_mode = getattr(
+    ydb, "QueryStrictSerializableReadWrite", None
+)
+if _strict_serializable_mode is not None:
+    _ydb_isolation_settings_map[IsolationLevel.STRICT_SERIALIZABLE] = (
+        _IsolationSettings(_strict_serializable_mode(), interactive=True)
+    )
 
 
 class BaseConnection(ABC):
@@ -119,6 +128,7 @@ class BaseConnection(ABC):
 
         self._tx_context: TxContext | AsyncTxContext | None = None
         self._tx_mode: ydb.BaseQueryTxMode = ydb.QuerySerializableReadWrite()
+        self._commit_timestamp: ydb.VirtualTimestamp | None = None
         self.interactive_transaction: bool = False
 
         if ydb_session_pool is not None:
@@ -177,26 +187,45 @@ class BaseConnection(ABC):
                 "Failed to set transaction mode: transaction is already began"
             )
 
+        if (
+            isolation_level == IsolationLevel.STRICT_SERIALIZABLE
+            and _strict_serializable_mode is None
+        ):
+            raise NotSupportedError(
+                "STRICT SERIALIZABLE requires a YDB Python SDK with "
+                "QueryStrictSerializableReadWrite support"
+            )
+
         ydb_isolation_settings = _ydb_isolation_settings_map[isolation_level]
 
         self._tx_mode = ydb_isolation_settings.ydb_mode
         self.interactive_transaction = ydb_isolation_settings.interactive
+        self._commit_timestamp = None
 
     def get_isolation_level(self) -> str:
+        if type(self._tx_mode) is _strict_serializable_mode:
+            return IsolationLevel.STRICT_SERIALIZABLE
         if self._tx_mode.name == ydb.QuerySerializableReadWrite().name:
             if self.interactive_transaction:
                 return IsolationLevel.SERIALIZABLE
             return IsolationLevel.AUTOCOMMIT
         if isinstance(self._tx_mode, ydb.QueryOnlineReadOnly):
-            if self._tx_mode.allow_inconsistent_reads:
-                return IsolationLevel.ONLINE_READONLY_INCONSISTENT
-            return IsolationLevel.ONLINE_READONLY
+            return (
+                IsolationLevel.ONLINE_READONLY_INCONSISTENT
+                if self._tx_mode.allow_inconsistent_reads
+                else IsolationLevel.ONLINE_READONLY
+            )
         if self._tx_mode.name == ydb.QueryStaleReadOnly().name:
             return IsolationLevel.STALE_READONLY
         if self._tx_mode.name == ydb.QuerySnapshotReadOnly().name:
             return IsolationLevel.SNAPSHOT_READONLY
         msg = f"{self._tx_mode.name} is not supported"
         raise NotSupportedError(msg)
+
+    @property
+    def commit_timestamp(self) -> ydb.VirtualTimestamp | None:
+        """The timestamp returned by the latest strict write commit, if any."""
+        return self._commit_timestamp
 
     def set_ydb_request_settings(self, value: ydb.BaseRequestSettings) -> None:
         self.request_settings = value
@@ -301,6 +330,7 @@ class Connection(BaseConnection):
 
     @handle_ydb_errors
     def begin(self) -> None:
+        self._commit_timestamp = None
         self._tx_context = None
         if self.interactive_transaction:
             self._session = self._session_pool.acquire()
@@ -308,9 +338,14 @@ class Connection(BaseConnection):
 
     @handle_ydb_errors
     def commit(self) -> None:
+        self._commit_timestamp = None
         if self._tx_context:
             settings = self._get_request_settings()
             self._tx_context.commit(settings=settings)
+            if type(self._tx_mode) is _strict_serializable_mode:
+                self._commit_timestamp = getattr(
+                    self._tx_context, "commit_timestamp", None
+                )
             self._tx_context = None
         if self._session:
             self._session_pool.release(self._session)
@@ -318,6 +353,7 @@ class Connection(BaseConnection):
 
     @handle_ydb_errors
     def rollback(self) -> None:
+        self._commit_timestamp = None
         if self._tx_context:
             settings = self._get_request_settings()
             self._tx_context.rollback(settings=settings)
@@ -515,6 +551,7 @@ class AsyncConnection(BaseConnection):
 
     @handle_ydb_errors
     async def begin(self) -> None:
+        self._commit_timestamp = None
         self._tx_context = None
         if self.interactive_transaction:
             self._session = await self._session_pool.acquire()
@@ -522,9 +559,14 @@ class AsyncConnection(BaseConnection):
 
     @handle_ydb_errors
     async def commit(self) -> None:
+        self._commit_timestamp = None
         if self._tx_context:
             settings = self._get_request_settings()
             await self._tx_context.commit(settings=settings)
+            if type(self._tx_mode) is _strict_serializable_mode:
+                self._commit_timestamp = getattr(
+                    self._tx_context, "commit_timestamp", None
+                )
             self._tx_context = None
         if self._session:
             await self._session_pool.release(self._session)
@@ -532,6 +574,7 @@ class AsyncConnection(BaseConnection):
 
     @handle_ydb_errors
     async def rollback(self) -> None:
+        self._commit_timestamp = None
         if self._tx_context:
             settings = self._get_request_settings()
             await self._tx_context.rollback(settings=settings)

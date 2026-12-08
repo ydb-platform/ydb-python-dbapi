@@ -4,6 +4,7 @@ from collections.abc import AsyncGenerator
 from collections.abc import Generator
 from contextlib import suppress
 from inspect import iscoroutine
+from uuid import uuid4
 
 import pytest
 import pytest_asyncio
@@ -20,6 +21,47 @@ def maybe_await(obj: callable) -> any:
 
 
 class BaseDBApiTestSuit:
+    def _test_strict_serializable_commit_timestamp(
+        self, connection: dbapi.Connection | dbapi.AsyncConnection
+    ) -> None:
+        if not hasattr(ydb, "QueryStrictSerializableReadWrite"):
+            pytest.skip("Requires Strict Serializable support in the YDB SDK")
+
+        level = dbapi.IsolationLevel.STRICT_SERIALIZABLE
+        connection.set_isolation_level(level)
+        assert connection.get_isolation_level() == level
+        table = f"strict_commit_{uuid4().hex}"
+        cursor = connection.cursor()
+        maybe_await(
+            cursor.execute_scheme(
+                f"CREATE TABLE {table} (id Int64 NOT NULL, PRIMARY KEY (id))"
+            )
+        )
+        try:
+            maybe_await(connection.begin())
+            maybe_await(cursor.execute(f"UPSERT INTO {table} (id) VALUES (1)"))
+            assert connection.commit_timestamp is None
+            maybe_await(connection.commit())
+            first = connection.commit_timestamp
+            assert isinstance(first, ydb.VirtualTimestamp)
+
+            maybe_await(connection.begin())
+            assert connection.commit_timestamp is None
+            maybe_await(cursor.execute(f"UPSERT INTO {table} (id) VALUES (2)"))
+            maybe_await(connection.commit())
+            second = connection.commit_timestamp
+            assert isinstance(second, ydb.VirtualTimestamp)
+            assert first < second
+
+            maybe_await(connection.begin())
+            maybe_await(cursor.execute("SELECT 1"))
+            maybe_await(connection.commit())
+            assert connection.commit_timestamp is None
+        finally:
+            maybe_await(connection.rollback())
+            maybe_await(cursor.execute_scheme(f"DROP TABLE {table}"))
+            maybe_await(cursor.close())
+
     def _test_isolation_level_read_only(
         self,
         connection: dbapi.Connection,
@@ -532,6 +574,11 @@ class BaseDBApiTestSuit:
 
 
 class TestConnection(BaseDBApiTestSuit):
+    def test_strict_serializable_commit_timestamp(
+        self, connection: dbapi.Connection
+    ) -> None:
+        self._test_strict_serializable_commit_timestamp(connection)
+
     @pytest.fixture
     def connection(
         self, connection_kwargs: dict
@@ -667,6 +714,14 @@ class TestConnection(BaseDBApiTestSuit):
 
 
 class TestAsyncConnection(BaseDBApiTestSuit):
+    @pytest.mark.asyncio
+    async def test_strict_serializable_commit_timestamp(
+        self, connection: dbapi.AsyncConnection
+    ) -> None:
+        await greenlet_spawn(
+            self._test_strict_serializable_commit_timestamp, connection
+        )
+
     @pytest_asyncio.fixture
     async def connection(
         self, connection_kwargs: dict

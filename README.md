@@ -53,6 +53,28 @@ async with async_connection.cursor() as cursor:
     rows = await cursor.fetchall()
 ```
 
+## Strict Serializable transactions
+
+Select `IsolationLevel.STRICT_SERIALIZABLE` for an interactive transaction.
+Read `connection.commit_timestamp` after a successful `commit()` to get the
+optional `ydb.VirtualTimestamp` returned by a commit with write effects.
+
+```python
+connection.set_isolation_level(ydb_dbapi.IsolationLevel.STRICT_SERIALIZABLE)
+connection.begin()
+with connection.cursor() as cursor:
+    cursor.execute("UPSERT INTO items (id, value) VALUES (1, 42)")
+connection.commit()
+timestamp = connection.commit_timestamp
+```
+
+Use the same isolation level and property with `AsyncConnection`, awaiting
+`begin()`, `execute()`, and `commit()`. The property is `None` when the server
+returns no timestamp. A new transaction, rollback, or isolation level change
+clears the property. Select this mode with a Python SDK that provides
+`QueryStrictSerializableReadWrite` and enable
+`table_service_config.enable_strict_serializable_isolation` on the server.
+
 ## Query parameters
 
 ### Standard mode (`pyformat=True`)
