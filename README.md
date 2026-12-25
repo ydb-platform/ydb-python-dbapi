@@ -53,6 +53,39 @@ async with async_connection.cursor() as cursor:
     rows = await cursor.fetchall()
 ```
 
+## Resource pools
+
+With YDB Python SDK 3.31.2 or later, pass the keyword-only argument
+`pool_id` to `execute()` or `executemany()` on either cursor type.
+The pool must already exist in your database.
+
+```python
+import ydb
+
+with connection.cursor() as cursor:
+    cursor.execute("SELECT 1", pool_id="analytics")
+    report = cursor.fetchall()
+    cursor.execute("SELECT 2")  # Use normal routing again.
+    regular = cursor.fetchall()
+
+async with async_connection.cursor() as cursor:
+    await cursor.executemany(
+        "SELECT $id",
+        [
+            {"$id": (1, ydb.PrimitiveType.Int64)},
+            {"$id": (2, ydb.PrimitiveType.Int64)},
+        ],
+        pool_id="analytics",
+    )
+    last_result = cursor.fetchall()
+```
+
+The ID applies to every item and retry of that call, including queries in
+an open transaction. It does not change the transaction boundaries.
+Omit `pool_id` or pass `None` to use normal routing. Otherwise, supply a
+non-blank string that can be encoded as UTF-8. Values that fail these checks
+raise `ProgrammingError` before the query starts, even for an empty batch.
+
 ## Query parameters
 
 ### Standard mode (`pyformat=True`)

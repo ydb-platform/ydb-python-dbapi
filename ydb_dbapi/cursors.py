@@ -39,6 +39,17 @@ if TYPE_CHECKING:
     )
 
 
+def _validate_pool_id(pool_id: str | None) -> None:
+    if pool_id is None:
+        return
+    if not isinstance(pool_id, str) or not pool_id.strip():
+        raise ProgrammingError("pool_id must be a non-blank string or None")
+    try:
+        pool_id.encode("utf-8")
+    except UnicodeEncodeError as exc:
+        raise ProgrammingError("pool_id must be encodable as UTF-8") from exc
+
+
 def _get_column_type(type_obj: Any) -> str:
     return str(ydb.convert.type_to_native(type_obj))
 
@@ -285,46 +296,48 @@ class Cursor(BufferedCursor):
 
     @handle_ydb_errors
     @invalidate_cursor_on_ydb_error
-    def _execute_session_query(
+    def _execute_query(
         self,
         query: str,
-        parameters: dict | None = None,
+        parameters: dict | None,
+        pool_id: str | None,
     ) -> list[ydb.convert.ResultSet]:
         settings = self._get_request_settings()
+
+        def execute_tx(
+            tx_context: ydb.QueryTxContext, *, commit_tx: bool
+        ) -> list[ydb.convert.ResultSet]:
+            if pool_id is None:
+                stream = tx_context.execute(
+                    query=query,
+                    parameters=parameters,
+                    commit_tx=commit_tx,
+                    settings=settings,
+                )
+            else:
+                stream = tx_context.execute(
+                    query=query,
+                    parameters=parameters,
+                    commit_tx=commit_tx,
+                    settings=settings,
+                    pool_id=pool_id,
+                )
+            return self._materialize(stream)
+
+        tx_context = self._tx_context
+        if tx_context is not None:
+            return execute_tx(tx_context, commit_tx=False)
 
         def callee(
             session: ydb.QuerySession,
         ) -> list[ydb.convert.ResultSet]:
-            return self._materialize(
-                session.transaction(self._tx_mode).execute(
-                    query=query,
-                    parameters=parameters,
-                    commit_tx=True,
-                    settings=settings,
-                )
+            return execute_tx(
+                session.transaction(self._tx_mode), commit_tx=True
             )
 
         return self._session_pool.retry_operation_sync(
             callee,
             retry_settings=self._retry_settings,
-        )
-
-    @handle_ydb_errors
-    @invalidate_cursor_on_ydb_error
-    def _execute_transactional_query(
-        self,
-        tx_context: ydb.QueryTxContext,
-        query: str,
-        parameters: dict | None = None,
-    ) -> list[ydb.convert.ResultSet]:
-        settings = self._get_request_settings()
-        return self._materialize(
-            tx_context.execute(
-                query=query,
-                parameters=parameters,
-                commit_tx=False,
-                settings=settings,
-            )
         )
 
     def execute_scheme(
@@ -348,9 +361,12 @@ class Cursor(BufferedCursor):
         self,
         query: str,
         parameters: ParametersType | None = None,
+        *,
+        pool_id: str | None = None,
     ) -> None:
         self._raise_if_closed()
         self._raise_if_running()
+        _validate_pool_id(pool_id)
 
         query = self._append_table_path_prefix(query)
 
@@ -360,25 +376,25 @@ class Cursor(BufferedCursor):
         ydb_parameters = _as_ydb_parameters(parameters)
         self._begin_query()
 
-        if self._tx_context is not None:
-            result_list = self._execute_transactional_query(
-                tx_context=self._tx_context,
-                query=query,
-                parameters=ydb_parameters,
-            )
-        else:
-            result_list = self._execute_session_query(
-                query=query, parameters=ydb_parameters
-            )
-
+        result_list = self._execute_query(
+            query=query, parameters=ydb_parameters, pool_id=pool_id
+        )
         self._fill_buffer(result_list)
         self._finish_query()
 
     def executemany(
-        self, query: str, seq_of_parameters: Sequence[ParametersType]
+        self,
+        query: str,
+        seq_of_parameters: Sequence[ParametersType],
+        *,
+        pool_id: str | None = None,
     ) -> None:
+        _validate_pool_id(pool_id)
         for parameters in seq_of_parameters:
-            self.execute(query, parameters)
+            if pool_id is None:
+                self.execute(query, parameters)
+            else:
+                self.execute(query, parameters, pool_id=pool_id)
 
     def nextset(self) -> bool:
         return False
@@ -476,46 +492,48 @@ class AsyncCursor(BufferedCursor):
 
     @handle_ydb_errors
     @invalidate_cursor_on_ydb_error
-    async def _execute_session_query(
+    async def _execute_query(
         self,
         query: str,
-        parameters: dict | None = None,
+        parameters: dict | None,
+        pool_id: str | None,
     ) -> list[ydb.convert.ResultSet]:
         settings = self._get_request_settings()
+
+        async def execute_tx(
+            tx_context: ydb.aio.QueryTxContext, *, commit_tx: bool
+        ) -> list[ydb.convert.ResultSet]:
+            if pool_id is None:
+                stream = await tx_context.execute(
+                    query=query,
+                    parameters=parameters,
+                    commit_tx=commit_tx,
+                    settings=settings,
+                )
+            else:
+                stream = await tx_context.execute(
+                    query=query,
+                    parameters=parameters,
+                    commit_tx=commit_tx,
+                    settings=settings,
+                    pool_id=pool_id,
+                )
+            return await self._materialize(stream)
+
+        tx_context = self._tx_context
+        if tx_context is not None:
+            return await execute_tx(tx_context, commit_tx=False)
 
         async def callee(
             session: ydb.aio.QuerySession,
         ) -> list[ydb.convert.ResultSet]:
-            return await self._materialize(
-                await session.transaction(self._tx_mode).execute(
-                    query=query,
-                    parameters=parameters,
-                    commit_tx=True,
-                    settings=settings,
-                )
+            return await execute_tx(
+                session.transaction(self._tx_mode), commit_tx=True
             )
 
         return await self._session_pool.retry_operation_async(
             callee,
             retry_settings=self._retry_settings,
-        )
-
-    @handle_ydb_errors
-    @invalidate_cursor_on_ydb_error
-    async def _execute_transactional_query(
-        self,
-        tx_context: ydb.aio.QueryTxContext,
-        query: str,
-        parameters: dict | None = None,
-    ) -> list[ydb.convert.ResultSet]:
-        settings = self._get_request_settings()
-        return await self._materialize(
-            await tx_context.execute(
-                query=query,
-                parameters=parameters,
-                commit_tx=False,
-                settings=settings,
-            )
         )
 
     async def execute_scheme(
@@ -539,9 +557,12 @@ class AsyncCursor(BufferedCursor):
         self,
         query: str,
         parameters: ParametersType | None = None,
+        *,
+        pool_id: str | None = None,
     ) -> None:
         self._raise_if_closed()
         self._raise_if_running()
+        _validate_pool_id(pool_id)
 
         query = self._append_table_path_prefix(query)
 
@@ -551,25 +572,25 @@ class AsyncCursor(BufferedCursor):
         ydb_parameters = _as_ydb_parameters(parameters)
         self._begin_query()
 
-        if self._tx_context is not None:
-            result_list = await self._execute_transactional_query(
-                tx_context=self._tx_context,
-                query=query,
-                parameters=ydb_parameters,
-            )
-        else:
-            result_list = await self._execute_session_query(
-                query=query, parameters=ydb_parameters
-            )
-
+        result_list = await self._execute_query(
+            query=query, parameters=ydb_parameters, pool_id=pool_id
+        )
         self._fill_buffer(result_list)
         self._finish_query()
 
     async def executemany(
-        self, query: str, seq_of_parameters: Sequence[ParametersType]
+        self,
+        query: str,
+        seq_of_parameters: Sequence[ParametersType],
+        *,
+        pool_id: str | None = None,
     ) -> None:
+        _validate_pool_id(pool_id)
         for parameters in seq_of_parameters:
-            await self.execute(query, parameters)
+            if pool_id is None:
+                await self.execute(query, parameters)
+            else:
+                await self.execute(query, parameters, pool_id=pool_id)
 
     async def nextset(self) -> bool:
         return False

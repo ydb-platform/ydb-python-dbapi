@@ -2244,4 +2244,4 @@ yc = ["yandexcloud"]
 [metadata]
 lock-version = "2.1"
 python-versions = "^3.10"
-content-hash = "8999616b21c3d78d07df77f11357d01f6a2796b549f51e56cb6c2883ebb372b1"
+content-hash = "22ddaf4a41f3f4e770a87311522239461c28748897b70876036663acc25c2096"
